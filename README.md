@@ -43,22 +43,25 @@ built end-to-end: data pipeline, contrastive training, two-stage retrieval, ligh
 - an earlier version of this readme reported 3.2x recall@10. that number came from reranker features that were the relevance definition itself, and from a gallery larger than the labelled set. both are fixed here (`src/eval_serve_parity.py` reproduces the old leakage).
 
 ## architecture
+
+```text
 text query / image
-│
-▼
+        |
+        v
 clip vit-b/32 (frozen)
-│  raw 512-dim embedding
-▼
+        |  raw 512-dim embedding
+        v
 trained projection head (mlp + residual + layernorm)
-│  projected 512-dim embedding (l2 normalized)
-▼
+        |  projected 512-dim embedding (l2 normalized)
+        v
 faiss flat ip index
-│  top-100 candidates
-▼
-lightgbm ranker
-│  rerank by 6 serve-time features
-▼
+        |  top-100 candidates
+        v
+lightgbm ranker (text queries only)
+        |  rerank by 6 serve-time features
+        v
 top-k results
+```
 
 **stage 1 retrieval (faiss).** projected clip vectors indexed with `IndexFlatIP`. inner product on l2-normalized vectors equals cosine similarity. retrieves top-100 candidates in ~1ms.
 
@@ -68,7 +71,7 @@ top-k results
 
 **projection heads.** two-layer mlp (512 → 1024 → 512) with gelu, dropout 0.1, residual connection, layernorm. trained with infonce contrastive loss + mined hard negatives.
 
-200,000 (anchor, positive, hard_negative) triplets mined from train split:
+about 200k (anchor, positive, hard_negative) triplets (199,709 after filtering) mined from the train split:
 - **positive**: another product sharing (articleType, baseColour, gender) with anchor
 - **hard negative**: same articleType, different baseColour, picked from clip's top-50 nearest neighbors (visually confusable items)
 
@@ -98,9 +101,9 @@ the v1 reranker also used article, colour and gender match features, which are t
 
 ## dataset
 
-paramaggarwal/fashion-product-images-dataset. 44,441 product images. 7 master categories (apparel, accessories, footwear, ...), 47 subcategories, 142 article types, 46 colors. structured metadata: gender, season, usage, productDisplayName.
+paramaggarwal/fashion-product-images-dataset. 44,441 product images in the download. 7 master categories (apparel, accessories, footwear, ...), 47 subcategories, 142 article types, 46 colors. structured metadata: gender, season, usage, productDisplayName.
 
-**preprocessing**: dropped 5 corrupt rows. captions built by concatenating `productDisplayName + baseColour + articleType + gender + usage + season`.
+**preprocessing**: `src/prepare_metadata.py` reads `styles.csv` (44,424 parseable rows), drops the 5 whose image file is missing from the download, and adds an `img_path` column, leaving 44,419 products. captions built by concatenating `productDisplayName + baseColour + articleType + gender + usage + season`.
 
 **splits**: 80/10/10 stratified by articleType. evaluation queries: test products with at least 2 relevant items in the test split (3,878 queries).
 
@@ -125,6 +128,7 @@ unzip data/raw/fashion-product-images-dataset.zip -d data/raw
 rm data/raw/fashion-product-images-dataset.zip
 
 # run the full pipeline
+python src/prepare_metadata.py      # clean styles.csv -> metadata_clean.csv (drops 5 rows)
 python src/embeddings.py            # ~10 min on m5 mps
 python src/text_embeddings.py       # ~1 min
 python src/split.py                 # instant
@@ -152,9 +156,12 @@ npm run dev
 open http://localhost:5173.
 
 ## project structure
-fashion-search/
+
+```text
+fashion-visual-search/
 ├── ml-service/
 │   ├── src/
+│   │   ├── prepare_metadata.py     # clean styles.csv, drop rows with no image
 │   │   ├── embeddings.py           # clip image embeddings
 │   │   ├── text_embeddings.py      # clip text embeddings
 │   │   ├── split.py                # train/val/test, eval set
@@ -181,6 +188,7 @@ fashion-search/
 ├── frontend/
 │   └── src/App.jsx                 # react + tailwind ui
 └── package.json                    # npm run dev (concurrently)
+```
 
 ## engineering notes
 
