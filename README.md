@@ -1,6 +1,6 @@
 # fashion visual search
 
-multi-modal search over 44k fashion products. clip embeddings + trained projection heads + learned reranker. supports text-to-image and image-to-image queries with sub-200ms latency.
+multi-modal search over 44k fashion products. clip embeddings + trained projection heads + learned reranker. supports text-to-image and image-to-image queries with about 15-25 ms server-side latency per text query once warm (apple m-series, mps; the first request after startup takes about 300 ms).
 
 built end-to-end: data pipeline, contrastive training, two-stage retrieval, lightgbm learning-to-rank, fastapi service, react ui.
 
