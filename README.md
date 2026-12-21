@@ -6,18 +6,41 @@ built end-to-end: data pipeline, contrastive training, two-stage retrieval, ligh
 
 ## results
 
-evaluated on a held-out test set of 3,878 queries (4,411 test products, 80/10/10 split stratified by article type). ground truth: products sharing (articleType, baseColour, gender) with the query, avg 22.8 relevant items per query.
+**evaluation protocol.** the gallery is the test split only: 4,410 images that neither the projection heads nor the reranker trained on. a query's relevant items are the gallery items sharing the attributes it states. relevance is a catalog-attribute proxy, not human judgment.
 
-| metric | base clip | + projection heads | + lightgbm rerank | lift vs base |
-|--------|----------:|-------------------:|------------------:|-------------:|
-| recall@1  | 0.007 | 0.011 | 0.023 | +215% |
-| recall@5  | 0.029 | 0.053 | 0.105 | +256% |
-| recall@10 | 0.056 | 0.095 | 0.179 | +223% |
-| recall@20 | 0.100 | 0.165 | 0.269 | +170% |
-| ndcg@10   | 0.057 | 0.100 | 0.155 | +172% |
-| map@10    | 0.025 | 0.045 | 0.080 | +219% |
+**text search, full-caption queries** (3,878 queries, avg 22.8 relevant items each)
 
-**3.2x recall@10**, **2.7x ndcg@10**, **3.2x map@10** over frozen-clip baseline. each stage contributes measurable lift.
+| metric | frozen clip | + projection heads | + reranker |
+|--------|------------:|-------------------:|-----------:|
+| recall@10    | 0.316 | 0.457 | 0.552 |
+| precision@10 | 0.354 | 0.524 | 0.605 |
+| ndcg@10      | 0.453 | 0.679 | 0.816 |
+| map@10       | 0.323 | 0.566 | 0.731 |
+
+**text search, short typed queries** (4,410 queries like "navy blue shirts men", "women heels"; each states a random subset of type, colour and gender)
+
+| metric | frozen clip | + projection heads | + reranker |
+|--------|------------:|-------------------:|-----------:|
+| precision@1  | 0.566 | 0.689 | 0.981 |
+| precision@10 | 0.475 | 0.559 | 0.758 |
+| ndcg@10      | 0.563 | 0.673 | 0.966 |
+| map@10       | 0.452 | 0.564 | 0.952 |
+
+**image search, image to image** (3,878 queries, projected similarity only, no reranker)
+
+| metric | frozen clip | + projection heads |
+|--------|------------:|-------------------:|
+| recall@10    | 0.183 | 0.304 |
+| precision@10 | 0.210 | 0.353 |
+| ndcg@10      | 0.277 | 0.451 |
+| map@10       | 0.175 | 0.337 |
+
+**how to read these**
+- the projection heads lift recall@10 by **1.45x** for text and **1.66x** for image search over frozen clip. these are the cleanest numbers.
+- the reranker lifts ndcg@10 from 0.68 to 0.82 on full-caption queries and from 0.67 to 0.97 on short queries.
+- the reranker's biggest feature is query-token coverage of the product caption, so it behaves as a learned dense + lexical hybrid. relevance labels come from the same catalog attributes that appear in captions, so the short-query reranker numbers overstate real-world gains. treat them as "works well on attribute-style queries".
+- the reranker is text-only. image queries use projected similarity.
+- an earlier version of this readme reported 3.2x recall@10. that number came from reranker features that were the relevance definition itself, and from a gallery larger than the labelled set. both are fixed here (`src/eval_serve_parity.py` reproduces the old leakage).
 
 ## architecture
 text query / image
@@ -33,13 +56,13 @@ faiss flat ip index
 │  top-100 candidates
 ▼
 lightgbm ranker
-│  rerank by 8 features
+│  rerank by 6 serve-time features
 ▼
 top-k results
 
 **stage 1 retrieval (faiss).** projected clip vectors indexed with `IndexFlatIP`. inner product on l2-normalized vectors equals cosine similarity. retrieves top-100 candidates in ~1ms.
 
-**stage 2 rerank (lightgbm).** lambdarank objective. features: projected similarity, raw clip similarity, articleType match, baseColour match, gender match, season match, usage match, caption token overlap.
+**stage 2 rerank (lightgbm).** lambdarank over the top-100 candidates, text queries only. features: projected similarity, raw clip similarity, gap to the top candidate, token jaccard and query-token coverage against the product caption, and dense rank. every feature exists at query time. image queries skip this stage.
 
 ## training
 
@@ -51,22 +74,20 @@ top-k results
 
 15 epochs max, early stopping on val recall@10, best epoch 6. 5 seconds per epoch on m5 mps with 195k training pairs at batch 512.
 
-**lightgbm reranker.** 2,000,000 training rows (20k queries × 100 candidates). objective lambdarank, 200 trees, learning rate 0.1, num_leaves 63. trained on cpu in ~30 seconds.
+**lightgbm reranker (v2).** trained on the val split only: 3,865 full-caption queries and 4,404 short queries, 100 candidates each, gallery = val images, so it never sees test images or the images the heads trained on. objective lambdarank, 200 trees, learning rate 0.05, num_leaves 31. the same model is served for text queries.
 
-feature importance (gain):
+feature importance (gain share):
 
-| feature | importance |
-|---------|-----------:|
-| caption_overlap | 2284 |
-| proj_sim | 835 |
-| base_sim | 595 |
-| season_match | 486 |
-| usage_match | 390 |
-| gender_match | 165 |
-| article_match | 150 |
-| color_match | 82 |
+| feature | share |
+|---------|------:|
+| coverage | 0.510 |
+| rank | 0.209 |
+| jaccard | 0.154 |
+| proj_gap | 0.084 |
+| proj_sim | 0.039 |
+| base_sim | 0.005 |
 
-caption_overlap dominates because product captions encode color, type, and gender. future work: train a separate reranker for image queries without caption_overlap.
+the v1 reranker also used article, colour and gender match features, which are the relevance definition. it looked better offline and could not work at serve time, so v2 drops them.
 
 ## stack
 
@@ -112,9 +133,10 @@ python src/pair_mining.py           # ~4 min
 python src/train.py                 # ~2 min, 15 epochs
 python src/eval_trained.py          # trained heads numbers
 python src/project_embeddings.py    # cache projected vectors
-python src/build_rerank_data.py     # ~2 min
-python src/train_reranker.py        # ~1 min
-python src/eval_reranker.py         # final comparison table
+python src/make_short_queries.py    # short user-style queries
+python src/encode_short_queries.py  # clip + trained text head, seconds on mps
+python src/rerank_v2.py             # clean-protocol eval + reranker v2
+python src/rerank_v2_short.py       # short-query eval, writes the served reranker_v2_mixed.txt
 python src/build_faiss_index.py     # build serving index
 
 # install backend + frontend
@@ -141,9 +163,14 @@ fashion-search/
 │   │   ├── train.py                # contrastive training
 │   │   ├── eval_trained.py         # trained projection heads eval
 │   │   ├── project_embeddings.py   # cache projected vectors
-│   │   ├── build_rerank_data.py    # generate reranker training data
-│   │   ├── train_reranker.py       # lightgbm lambdarank
-│   │   ├── eval_reranker.py        # full pipeline eval
+│   │   ├── build_rerank_data.py    # generate reranker training data (v1, superseded)
+│   │   ├── train_reranker.py       # lightgbm lambdarank (v1, superseded)
+│   │   ├── eval_reranker.py        # full pipeline eval (v1, superseded)
+│   │   ├── rerank_v2.py            # clean-protocol eval + reranker v2
+│   │   ├── rerank_v2_short.py      # short-query eval, trains served reranker
+│   │   ├── make_short_queries.py   # user-style query generator
+│   │   ├── encode_short_queries.py # clip + head encoding of those queries
+│   │   ├── eval_serve_parity.py    # reproduces the v1 leakage
 │   │   ├── build_faiss_index.py    # serving index
 │   │   └── api.py                  # fastapi service
 │   ├── models/                     # trained artifacts (gitignored)
@@ -163,13 +190,6 @@ a few non-obvious problems hit during development:
 
 - **mps + libomp conflicts.** pytorch (mps), lightgbm, and faiss each ship their own openmp runtime. loading them in the same fastapi process triggered segfaults and deadlocks. fixed by (1) importing lightgbm before torch, (2) `torch.set_num_threads(1)`, (3) using a permanent cpu clip model for image encoding (mps vision_model hangs after lightgbm is loaded).
 
-- **caption_overlap feature.** dominates the reranker because text captions encode color and article type. effective for text queries, ineffective for image queries. real fix is to train two separate rerankers, one per query mode.
+- **reranker leakage.** the first reranker used article, colour and gender match features, which are the relevance definition, and was evaluated over a gallery 10x larger than its labelled set. fixing the protocol (test-only gallery, reranker trained on val) and restricting features to what exists at query time cut the headline recall@10 lift from 3.2x to 1.45x for the heads alone and 1.75x with the reranker.
 
 - **rerank latency.** initial implementation called `faiss.reconstruct()` 100 times per query inside a loop. vectorizing the candidate feature extraction took latency from 1133ms to 95ms (12x).
-
-## generate requirements.txt
-
-```bash
-cd ml-service
-pip freeze > requirements.txt
-```
