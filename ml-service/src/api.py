@@ -33,11 +33,8 @@ TOP_K_CANDIDATES = 100
 DEFAULT_TOP_K = 20
 MODEL_NAME = "openai/clip-vit-base-patch32"
 
-FEATURE_COLS = [
-    "proj_sim", "base_sim",
-    "article_match", "color_match", "gender_match",
-    "season_match", "usage_match", "caption_overlap",
-]
+# v2 reranker: only features that exist at query time (no label-defining attribute matches)
+FEATURE_COLS = ["proj_sim", "base_sim", "proj_gap", "jaccard", "coverage", "rank"]
 
 
 def overlap(a, b):
@@ -83,7 +80,7 @@ faiss_ids = np.load(MODELS / "faiss_ids.npy")
 assert np.array_equal(faiss_ids, img_ids), "faiss id order mismatch"
 
 print("[startup] loading reranker...")
-booster = lgb.Booster(model_file=str(MODELS / "reranker.txt"))
+booster = lgb.Booster(model_file=str(MODELS / "reranker_v2_mixed.txt"))
 
 print("[startup] ready.")
 
@@ -116,59 +113,37 @@ def encode_image(pil_image: Image.Image) -> np.ndarray:
 
 
 def build_features(q_meta, raw_query_vec, proj_query_vec, candidate_ids):
-    """build lightgbm feature matrix for a list of candidates, vectorized."""
-    q_art = q_meta.get("articleType") or ""
-    q_color = q_meta.get("baseColour") or ""
-    q_gender = q_meta.get("gender") or ""
-    q_season = q_meta.get("season") or ""
-    q_usage = q_meta.get("usage") or ""
-    q_caption = q_meta.get("caption") or ""
+    """v2 feature matrix for candidates (given in faiss rank order), vectorized.
+    columns: proj_sim, base_sim, proj_gap, jaccard, coverage, rank."""
+    q_tokens = set(str(q_meta.get("caption") or "").lower().split())
 
-    # filter to valid ids and get their array indices in one pass
-    valid_ids = []
-    valid_idxs = []
-    for cid in candidate_ids:
+    valid_ids, valid_idxs, ranks = [], [], []
+    for r, cid in enumerate(candidate_ids):
         if cid in meta_idx.index:
             valid_ids.append(cid)
             valid_idxs.append(id_to_idx[cid])
+            ranks.append(r)
     if not valid_ids:
-        return np.zeros((0, 8), dtype=np.float32), []
+        return np.zeros((0, len(FEATURE_COLS)), dtype=np.float32), []
 
-    valid_idxs_arr = np.asarray(valid_idxs)
-
-    # batched similarities: one matmul each, not 100 dot products
-    proj_vecs = np.asarray([faiss_index.reconstruct(int(i)) for i in valid_idxs_arr])
+    idxs = np.asarray(valid_idxs)
+    proj_vecs = np.asarray([faiss_index.reconstruct(int(i)) for i in idxs])
     proj_sims = (proj_vecs @ proj_query_vec).astype(np.float32)
-    base_sims = (img_emb_raw[valid_idxs_arr] @ raw_query_vec).astype(np.float32)
+    base_sims = (img_emb_raw[idxs] @ raw_query_vec).astype(np.float32)
+    proj_gap = proj_sims - proj_sims.max()
 
-    # batch metadata via .loc on a list
-    sub = meta_idx.loc[valid_ids]
-    art = sub["articleType"].astype(str).to_numpy()
-    color = sub["baseColour"].astype(str).to_numpy()
-    gender = sub["gender"].astype(str).to_numpy()
-    season = sub["season"].fillna("").astype(str).to_numpy()
-    usage = sub["usage"].fillna("").astype(str).to_numpy()
-    captions = sub["caption"].fillna("").astype(str).to_numpy()
-
-    article_match = (art == q_art).astype(np.float32)
-    color_match = (color == q_color).astype(np.float32)
-    gender_match = (gender == q_gender).astype(np.float32)
-    season_match = ((season == q_season) & (season != "") & (q_season != "")).astype(np.float32)
-    usage_match = ((usage == q_usage) & (usage != "") & (q_usage != "")).astype(np.float32)
-
-    # caption overlap (this loop is unavoidable, but it's fast on strings)
-    q_tokens = set(q_caption.lower().split())
-    co = np.zeros(len(valid_ids), dtype=np.float32)
+    captions = meta_idx.loc[valid_ids]["caption"].fillna("").astype(str).to_numpy()
+    jac = np.zeros(len(valid_ids), dtype=np.float32)
+    cov = np.zeros(len(valid_ids), dtype=np.float32)
     if q_tokens:
         for i, c_cap in enumerate(captions):
             c_tokens = set(c_cap.lower().split())
             if c_tokens:
-                co[i] = len(q_tokens & c_tokens) / len(q_tokens | c_tokens)
+                inter = len(q_tokens & c_tokens)
+                jac[i] = inter / len(q_tokens | c_tokens)
+                cov[i] = inter / len(q_tokens)
 
-    X = np.stack([
-        proj_sims, base_sims, article_match, color_match, gender_match,
-        season_match, usage_match, co,
-    ], axis=1)
+    X = np.stack([proj_sims, base_sims, proj_gap, jac, cov, np.asarray(ranks, dtype=np.float32)], axis=1)
     return X.astype(np.float32), valid_ids
 
 
@@ -282,7 +257,7 @@ def search_text(q: str, top_k: int = DEFAULT_TOP_K, rerank: bool = True):
 
     t0 = time.perf_counter()
     raw_vec, proj_vec = encode_text(q)
-    # for text query we don't have structured metadata; use empty fields and rely on caption overlap
+    # text queries carry no structured metadata; the reranker uses the query text itself
     q_meta = {"caption": q}
     results = search_with_projected_vec(proj_vec, raw_vec, q_meta, top_k, rerank=rerank)
     dt = (time.perf_counter() - t0) * 1000
@@ -322,6 +297,7 @@ def search_image(image: UploadFile = File(...), top_k: int = Form(DEFAULT_TOP_K)
     raw_vec, proj_vec = encode_image(pil_img)
     print("[image] encoded, searching...", flush=True)
     q_meta = {"caption": ""}
+    rerank = False  # v2 reranker needs query text; image queries use projected similarity only
     results = search_with_projected_vec(proj_vec, raw_vec, q_meta, top_k, rerank=rerank)
     print(f"[image] done, {len(results)} results", flush=True)
     dt = (time.perf_counter() - t0) * 1000
